@@ -1257,10 +1257,168 @@ static const CLSID AUDIO_CLSID_MMDeviceEnumerator =
     { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
 static const IID AUDIO_IID_IMMDeviceEnumerator =
     { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+static const IID AUDIO_IID_IMMNotificationClient =
+    { 0x7991EEC9, 0x7E89, 0x4D85, { 0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0 } };
 static const IID AUDIO_IID_IAudioClient =
     { 0x1CB9AD4C, 0xDBFA, 0x4C32, { 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2 } };
 static const IID AUDIO_IID_IAudioRenderClient =
     { 0xF294ACFC, 0x3146, 0x4483, { 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2 } };
+
+typedef struct {
+    IMMNotificationClient iface;
+    volatile LONG         device_changed;
+    HANDLE                wake_event;
+} AudioDeviceNotifier;
+
+static HRESULT STDMETHODCALLTYPE audio_notif_qi(IMMNotificationClient *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &AUDIO_IID_IMMNotificationClient)) {
+        *ppv = self;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE audio_notif_addref(IMMNotificationClient *self)
+{
+    (void)self;
+    return 1;
+}
+
+static ULONG STDMETHODCALLTYPE audio_notif_release(IMMNotificationClient *self)
+{
+    (void)self;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE audio_notif_state_changed(
+    IMMNotificationClient *self, LPCWSTR device_id, DWORD new_state)
+{
+    (void)self; (void)device_id; (void)new_state;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE audio_notif_added(IMMNotificationClient *self, LPCWSTR device_id)
+{
+    (void)self; (void)device_id;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE audio_notif_removed(IMMNotificationClient *self, LPCWSTR device_id)
+{
+    (void)self; (void)device_id;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE audio_notif_default_changed(
+    IMMNotificationClient *self, EDataFlow flow, ERole role, LPCWSTR default_device_id)
+{
+    AudioDeviceNotifier *n = (AudioDeviceNotifier *)self;
+    (void)default_device_id;
+    if (flow == eRender && role == eConsole) {
+        InterlockedExchange(&n->device_changed, 1);
+        if (n->wake_event) SetEvent(n->wake_event);
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE audio_notif_prop_changed(
+    IMMNotificationClient *self, LPCWSTR device_id, const PROPERTYKEY key)
+{
+    (void)self; (void)device_id; (void)key;
+    return S_OK;
+}
+
+static IMMNotificationClientVtbl g_audio_notif_vtbl = {
+    audio_notif_qi,
+    audio_notif_addref,
+    audio_notif_release,
+    audio_notif_state_changed,
+    audio_notif_added,
+    audio_notif_removed,
+    audio_notif_default_changed,
+    audio_notif_prop_changed
+};
+
+static void audio_close_endpoint(IMMDevice **ppDev, IAudioClient **ppAC,
+                                 IAudioRenderClient **ppRC, BOOL *pStarted)
+{
+    if (*pStarted && *ppAC) {
+        IAudioClient_Stop(*ppAC);
+        *pStarted = FALSE;
+    }
+    if (*ppRC)  { IAudioRenderClient_Release(*ppRC); *ppRC = NULL; }
+    if (*ppAC)  { IAudioClient_Release(*ppAC);       *ppAC = NULL; }
+    if (*ppDev) { IMMDevice_Release(*ppDev);         *ppDev = NULL; }
+}
+
+static HRESULT audio_open_endpoint(VmDisplayIdd *d, IMMDeviceEnumerator *pEnum,
+                                   const WAVEFORMATEX *renderfmt, HANDLE render_event,
+                                   IMMDevice **ppDev, IAudioClient **ppAC,
+                                   IAudioRenderClient **ppRC, UINT32 *pBufFrames)
+{
+    IMMDevice *pDev = NULL;
+    IAudioClient *pAC = NULL;
+    IAudioRenderClient *pRC = NULL;
+    UINT32 buf_frames = 0;
+    HRESULT hr;
+
+    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(pEnum, eRender, eConsole, &pDev);
+    if (FAILED(hr)) return hr;
+
+    hr = IMMDevice_Activate(pDev, &AUDIO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&pAC);
+    if (FAILED(hr)) { IMMDevice_Release(pDev); return hr; }
+
+    /* Build the source format exactly matching what the guest is sending.
+       We deliberately do NOT call GetMixFormat: we never use the host's
+       mix format (Initialize runs with AUTOCONVERTPCM, so WASAPI converts
+       our renderfmt to whatever the endpoint needs). On some endpoints
+       (seen on AMD HD Audio) GetMixFormat returns
+       AUDCLNT_E_UNSUPPORTED_FORMAT for the configured default format,
+       which would needlessly kill the whole audio path. */
+    hr = IAudioClient_Initialize(pAC, AUDCLNT_SHAREMODE_SHARED,
+                                  AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+                                  AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                  400000, 0, renderfmt, NULL);
+    if (FAILED(hr)) {
+        idd_log(d, L"Audio: IAudioClient::Initialize failed 0x%08lX.", hr);
+        IAudioClient_Release(pAC);
+        IMMDevice_Release(pDev);
+        return hr;
+    }
+
+    hr = IAudioClient_GetBufferSize(pAC, &buf_frames);
+    if (FAILED(hr)) {
+        IAudioClient_Release(pAC);
+        IMMDevice_Release(pDev);
+        return hr;
+    }
+
+    hr = IAudioClient_GetService(pAC, &AUDIO_IID_IAudioRenderClient, (void **)&pRC);
+    if (FAILED(hr)) {
+        IAudioClient_Release(pAC);
+        IMMDevice_Release(pDev);
+        return hr;
+    }
+
+    ResetEvent(render_event);
+    hr = IAudioClient_SetEventHandle(pAC, render_event);
+    if (FAILED(hr)) {
+        IAudioRenderClient_Release(pRC);
+        IAudioClient_Release(pAC);
+        IMMDevice_Release(pDev);
+        return hr;
+    }
+
+    *ppDev = pDev;
+    *ppAC = pAC;
+    *ppRC = pRC;
+    *pBufFrames = buf_frames;
+    return S_OK;
+}
 
 static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 {
@@ -1282,7 +1440,12 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
     AudioHeader hdr;
     BOOL stream_started = FALSE;
     BOOL session_logged = FALSE;
+    BOOL notif_registered = FALSE;
+    AudioDeviceNotifier notifier;
     int  header_misses = 0;
+
+    ZeroMemory(&notifier, sizeof(notifier));
+    notifier.iface.lpVtbl = &g_audio_notif_vtbl;
 
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
@@ -1291,6 +1454,7 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
 
     /* Outer retry loop — keep trying to connect to the guest capture helper */
     while (!d->stop) {
+        ULONGLONG reopen_retry_at = 0;
         GUID svc; hcs_service_guid(d->os_type, 4, &svc);
         SOCKET s = connect_to_hv_service(&d->runtime_id, &svc, 1000);
         if (s == INVALID_SOCKET) {
@@ -1318,25 +1482,12 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         idd_log(d, L"Audio header: %lu Hz, %u ch, %u bits, tag=%u.",
                  hdr.sample_rate, hdr.channels, hdr.bits_per_sample, hdr.format_tag);
 
-        /* Set up WASAPI render on the default endpoint */
+        /* Set up WASAPI enumerator and default-device change notifications */
         hr = CoCreateInstance(&AUDIO_CLSID_MMDeviceEnumerator, NULL,
                                CLSCTX_ALL, &AUDIO_IID_IMMDeviceEnumerator,
                                (void **)&pEnum);
         if (FAILED(hr)) { idd_log(d, L"Audio: CoCreateInstance failed 0x%08lX.", hr); goto session_cleanup; }
 
-        hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(pEnum, eRender, eConsole, &pDev);
-        if (FAILED(hr)) { idd_log(d, L"Audio: GetDefaultAudioEndpoint failed 0x%08lX.", hr); goto session_cleanup; }
-
-        hr = IMMDevice_Activate(pDev, &AUDIO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&pAC);
-        if (FAILED(hr)) { idd_log(d, L"Audio: Activate failed 0x%08lX.", hr); goto session_cleanup; }
-
-        /* Build the source format exactly matching what the guest is sending.
-           We deliberately do NOT call GetMixFormat: we never use the host's
-           mix format (Initialize runs with AUTOCONVERTPCM, so WASAPI converts
-           our renderfmt to whatever the endpoint needs). On some endpoints
-           (seen on AMD HD Audio) GetMixFormat returns
-           AUDCLNT_E_UNSUPPORTED_FORMAT for the configured default format,
-           which would needlessly kill the whole audio path. */
         renderfmt = (WAVEFORMATEX *)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
         if (!renderfmt) goto session_cleanup;
         ZeroMemory(renderfmt, sizeof(WAVEFORMATEX));
@@ -1350,28 +1501,21 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
         renderfmt->cbSize          = 0;
         render_block_align         = renderfmt->nBlockAlign;
 
-        hr = IAudioClient_Initialize(pAC, AUDCLNT_SHAREMODE_SHARED,
-                                      AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
-                                      AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                      400000, 0, renderfmt, NULL);
-        if (FAILED(hr)) {
-            idd_log(d, L"Audio: IAudioClient::Initialize failed 0x%08lX.", hr);
-            goto session_cleanup;
-        }
-
-        hr = IAudioClient_GetBufferSize(pAC, &buf_frames);
-        if (FAILED(hr)) goto session_cleanup;
-
-        hr = IAudioClient_GetService(pAC, &AUDIO_IID_IAudioRenderClient, (void **)&pRC);
-        if (FAILED(hr)) goto session_cleanup;
-
         render_event = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (!render_event) goto session_cleanup;
-        hr = IAudioClient_SetEventHandle(pAC, render_event);
-        if (FAILED(hr)) goto session_cleanup;
 
-        idd_log(d, L"Audio render buffer: %lu frames.", buf_frames);
+        notifier.wake_event = render_event;
+        InterlockedExchange(&notifier.device_changed, 0);
+        if (SUCCEEDED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(pEnum, &notifier.iface)))
+            notif_registered = TRUE;
+
+        hr = audio_open_endpoint(d, pEnum, renderfmt, render_event, &pDev, &pAC, &pRC, &buf_frames);
+        if (SUCCEEDED(hr)) {
+            idd_log(d, L"Audio render buffer: %lu frames.", buf_frames);
+        } else {
+            idd_log(d, L"Audio: no default playback endpoint (0x%08lX), waiting for device.", hr);
+            reopen_retry_at = GetTickCount64() + 1000;
+        }
 
         /* Receive loop */
         while (!d->stop) {
@@ -1393,8 +1537,24 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
             }
             if (!recv_exact(d, s, scratch, (int)fh.bytes, RECV_PAYLOAD)) break;
 
-            /* Host-side mute: keep draining the socket but don't push to WASAPI */
-            if (d->audio_muted) continue;
+            /* Re-open WASAPI on host default playback device change or after disconnect */
+            if (InterlockedExchange(&notifier.device_changed, 0) ||
+                (!pAC && GetTickCount64() >= reopen_retry_at)) {
+                BOOL had_endpoint = (pAC != NULL);
+                audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                hr = audio_open_endpoint(d, pEnum, renderfmt, render_event, &pDev, &pAC, &pRC, &buf_frames);
+                if (SUCCEEDED(hr)) {
+                    reopen_retry_at = 0;
+                    idd_log(d, L"Audio switched to default playback device (%lu frames).", buf_frames);
+                } else {
+                    reopen_retry_at = GetTickCount64() + 1000;
+                    if (had_endpoint)
+                        idd_log(d, L"Audio: default playback device unavailable (0x%08lX), waiting.", hr);
+                }
+            }
+
+            /* Host-side mute or no active playback endpoint: keep draining the socket */
+            if (d->audio_muted || !pAC) continue;
 
             frames_in_payload = fh.bytes / render_block_align;
             if (frames_in_payload == 0) continue;
@@ -1402,14 +1562,38 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
             while (frame_offset < frames_in_payload && !d->stop && !d->audio_muted) {
                 UINT32 padding, free_frames, frames_to_write;
                 BYTE *dst;
+                if (InterlockedCompareExchange(&notifier.device_changed, 0, 0))
+                    break;
                 hr = IAudioClient_GetCurrentPadding(pAC, &padding);
-                if (FAILED(hr) || padding > buf_frames) goto session_cleanup;
+                if (FAILED(hr) || padding > buf_frames) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                        hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED) {
+                        audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                        InterlockedExchange(&notifier.device_changed, 1);
+                        break;
+                    }
+                    goto session_cleanup;
+                }
                 if (padding == 0 && buf_frames > 1) {
                     UINT32 lead_frames = buf_frames / 2;
                     hr = IAudioRenderClient_GetBuffer(pRC, lead_frames, &dst);
-                    if (FAILED(hr)) goto session_cleanup;
+                    if (FAILED(hr)) {
+                        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                            audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                            InterlockedExchange(&notifier.device_changed, 1);
+                            break;
+                        }
+                        goto session_cleanup;
+                    }
                     hr = IAudioRenderClient_ReleaseBuffer(pRC, lead_frames, AUDCLNT_BUFFERFLAGS_SILENT);
-                    if (FAILED(hr)) goto session_cleanup;
+                    if (FAILED(hr)) {
+                        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                            audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                            InterlockedExchange(&notifier.device_changed, 1);
+                            break;
+                        }
+                        goto session_cleanup;
+                    }
                     padding = lead_frames;
                 }
                 free_frames = buf_frames - padding;
@@ -1421,30 +1605,50 @@ static DWORD WINAPI audio_recv_thread_proc(LPVOID param)
                 frames_to_write = frames_in_payload - frame_offset;
                 if (frames_to_write > free_frames) frames_to_write = free_frames;
                 hr = IAudioRenderClient_GetBuffer(pRC, frames_to_write, &dst);
-                if (FAILED(hr)) goto session_cleanup;
+                if (FAILED(hr)) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                        audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                        InterlockedExchange(&notifier.device_changed, 1);
+                        break;
+                    }
+                    goto session_cleanup;
+                }
                 memcpy(dst, scratch + (size_t)frame_offset * render_block_align,
                     (size_t)frames_to_write * render_block_align);
                 hr = IAudioRenderClient_ReleaseBuffer(pRC, frames_to_write, 0);
-                if (FAILED(hr)) goto session_cleanup;
+                if (FAILED(hr)) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                        audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                        InterlockedExchange(&notifier.device_changed, 1);
+                        break;
+                    }
+                    goto session_cleanup;
+                }
                 frame_offset += frames_to_write;
                 if (!stream_started) {
                     ResetEvent(render_event);
                     hr = IAudioClient_Start(pAC);
-                    if (FAILED(hr)) goto session_cleanup;
+                    if (FAILED(hr)) {
+                        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                            audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
+                            InterlockedExchange(&notifier.device_changed, 1);
+                            break;
+                        }
+                        goto session_cleanup;
+                    }
                     stream_started = TRUE;
                 }
             }
         }
 
 session_cleanup:
-        if (stream_started && pAC) {
-            IAudioClient_Stop(pAC);
-            stream_started = FALSE;
+        if (notif_registered && pEnum) {
+            IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(pEnum, &notifier.iface);
+            notif_registered = FALSE;
         }
-        if (pRC)    { IAudioRenderClient_Release(pRC);    pRC = NULL; }
-        if (pAC)    { IAudioClient_Release(pAC);          pAC = NULL; }
+        notifier.wake_event = NULL;
+        audio_close_endpoint(&pDev, &pAC, &pRC, &stream_started);
         if (render_event) { CloseHandle(render_event); render_event = NULL; }
-        if (pDev)   { IMMDevice_Release(pDev);            pDev = NULL; }
         if (pEnum)  { IMMDeviceEnumerator_Release(pEnum); pEnum = NULL; }
         if (renderfmt) { CoTaskMemFree(renderfmt); renderfmt = NULL; }
 
