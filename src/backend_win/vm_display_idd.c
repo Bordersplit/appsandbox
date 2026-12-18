@@ -250,11 +250,16 @@ struct VmDisplayIdd {
     AsbDCompDevice          *composition;
     AsbDCompTarget          *target;
     UINT                    swap_flags;
+    UINT                    swap_width;
+    UINT                    swap_height;
     HANDLE                  present_event;
     BOOL                    present_ready;
     BOOL                    render_pending;
     volatile LONG           render_requested;
     volatile LONG           resize_requested;
+    UINT32                  resize_seq;
+    UINT32                  resize_done_seq;
+    CONDITION_VARIABLE      resize_done;
     volatile LONG           gpu_refresh_requested;
     CONDITION_VARIABLE      gpu_refresh_done;
     volatile LONG           rendered_size;
@@ -377,7 +382,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 static DWORD WINAPI     idd_window_thread_proc(LPVOID param);
 static DWORD WINAPI     idd_recv_thread_proc(LPVOID param);
 static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format);
-static void d3d_render_frame(VmDisplayIdd *d);
+static void d3d_render_frame(VmDisplayIdd *d, BOOL wait_for_present);
 static void d3d_recover(VmDisplayIdd *d);
 static void d3d_refresh_gpu(VmDisplayIdd *d);
 static void idd_request_render(VmDisplayIdd *d, BOOL resize);
@@ -536,7 +541,6 @@ static void ensure_idd_class(HINSTANCE hInst)
     if (g_idd_class_registered) return;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = idd_wnd_proc;
     wc.hInstance     = hInst;
     wc.hIcon         = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPSANDBOX));
@@ -550,7 +554,6 @@ static void ensure_idd_class(HINSTANCE hInst)
        hCursor=NULL so WM_SETCURSOR can set the guest cursor. */
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = idd_render_proc;
     wc.hInstance     = hInst;
     wc.hCursor       = NULL;
@@ -2038,14 +2041,18 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         BOOL can_acquire;
         BOOL screenshot_pending = FALSE;
         BOOL render = InterlockedExchange(&d->render_requested, 0) != 0;
+        BOOL resized = FALSE;
+        UINT32 done_seq = 0;
         if (InterlockedCompareExchange(&d->gpu_refresh_requested, 0, 0)) {
             d3d_refresh_gpu(d);
             render = TRUE;
         }
         if (InterlockedExchange(&d->resize_requested, 0)) {
             EnterCriticalSection(&d->frame_cs);
+            done_seq = d->resize_seq;
             d3d_resize_swap_chain(d, DXGI_FORMAT_UNKNOWN);
             LeaveCriticalSection(&d->frame_cs);
+            resized = TRUE;
             render = TRUE;
         }
         EnterCriticalSection(&d->frame_cs);
@@ -2074,7 +2081,14 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
             render = TRUE;
             timeout = 0;
         }
-        if (render || d->render_pending) d3d_render_frame(d);
+        if (render || d->render_pending) d3d_render_frame(d, resized);
+        if (resized) {
+            EnterCriticalSection(&d->frame_cs);
+            if ((INT32)(done_seq - d->resize_done_seq) > 0)
+                d->resize_done_seq = done_seq;
+            WakeAllConditionVariable(&d->resize_done);
+            LeaveCriticalSection(&d->frame_cs);
+        }
         if (d->stop) break;
         EnterCriticalSection(&d->frame_cs);
         can_acquire = idd_shared_can_acquire(d);
@@ -2088,6 +2102,9 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         else if (wait == WAIT_TIMEOUT && !d->composition) InterlockedExchange(&d->render_requested, 1);
         else if (wait == WAIT_FAILED) d3d_recover(d);
     }
+    EnterCriticalSection(&d->frame_cs);
+    WakeAllConditionVariable(&d->resize_done);
+    LeaveCriticalSection(&d->frame_cs);
     if (task) AvRevertMmThreadCharacteristics(task);
     return 0;
 }
@@ -2097,7 +2114,24 @@ static void idd_request_render(VmDisplayIdd *d, BOOL resize)
     if (!d || d->stop) return;
     if (!d->shared_thread && d->shared_disabled) {
         if (resize) d3d_resize_swap_chain(d, DXGI_FORMAT_UNKNOWN);
-        d3d_render_frame(d);
+        d3d_render_frame(d, resize);
+        return;
+    }
+    if (resize && d->shared_thread) {
+        ULONGLONG deadline = GetTickCount64() + 24;
+        UINT32 target_seq;
+        EnterCriticalSection(&d->frame_cs);
+        target_seq = ++d->resize_seq;
+        InterlockedExchange(&d->resize_requested, 1);
+        InterlockedExchange(&d->render_requested, 1);
+        if (d->shared_wake) SetEvent(d->shared_wake);
+        while (!d->stop && (INT32)(d->resize_done_seq - target_seq) < 0) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            if (!SleepConditionVariableCS(&d->resize_done, &d->frame_cs, (DWORD)(deadline - now)))
+                break;
+        }
+        LeaveCriticalSection(&d->frame_cs);
         return;
     }
     if (resize) InterlockedExchange(&d->resize_requested, 1);
@@ -2528,6 +2562,67 @@ static void d3d_release_composition(VmDisplayIdd *d)
     }
 }
 
+static HRESULT d3d_create_hwnd_swap_chain(VmDisplayIdd *d, IDXGIAdapter *adapter,
+                                          D3D_DRIVER_TYPE driver_type,
+                                          DXGI_FORMAT format, UINT flags)
+{
+    D3D_FEATURE_LEVEL feature_level;
+    IDXGIDevice *dxgi_dev = NULL;
+    IDXGIAdapter *dev_adapter = NULL;
+    IDXGIFactory2 *factory = NULL;
+    IDXGISwapChain1 *chain = NULL;
+    DXGI_SWAP_CHAIN_DESC1 info = {0};
+    DXGI_RGBA black = { 0.0f, 0.0f, 0.0f, 1.0f };
+    RECT rc;
+    HRESULT hr;
+
+    hr = D3D11CreateDevice(adapter, driver_type, NULL, 0,
+                           NULL, 0, D3D11_SDK_VERSION,
+                           &d->device, &feature_level, &d->ctx);
+    if (FAILED(hr)) return hr;
+
+    hr = d->device->lpVtbl->QueryInterface(d->device, &IID_IDXGIDevice, (void **)&dxgi_dev);
+    if (SUCCEEDED(hr))
+        hr = dxgi_dev->lpVtbl->GetAdapter(dxgi_dev, &dev_adapter);
+    if (SUCCEEDED(hr))
+        hr = dev_adapter->lpVtbl->GetParent(dev_adapter, &IID_IDXGIFactory2, (void **)&factory);
+
+    if (SUCCEEDED(hr)) {
+        UINT w = DEFAULT_WIDTH, h = DEFAULT_HEIGHT;
+        if (GetClientRect(d->render_hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+            w = (UINT)rc.right;
+            h = (UINT)rc.bottom;
+        }
+        info.Width = w;
+        info.Height = h;
+        info.Format = format;
+        info.SampleDesc.Count = 1;
+        info.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        info.BufferCount = 2;
+        info.Scaling = DXGI_SCALING_STRETCH;
+        info.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        info.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        info.Flags = flags;
+
+        hr = factory->lpVtbl->CreateSwapChainForHwnd(factory, (IUnknown *)d->device,
+                                                     d->render_hwnd, &info, NULL, NULL, &chain);
+        if (SUCCEEDED(hr)) {
+            factory->lpVtbl->MakeWindowAssociation(factory, d->render_hwnd, DXGI_MWA_NO_ALT_ENTER);
+            chain->lpVtbl->SetBackgroundColor(chain, &black);
+            d->swap_chain = (IDXGISwapChain *)chain;
+        }
+    }
+
+    if (factory) factory->lpVtbl->Release(factory);
+    if (dev_adapter) dev_adapter->lpVtbl->Release(dev_adapter);
+    if (dxgi_dev) dxgi_dev->lpVtbl->Release(dxgi_dev);
+    if (FAILED(hr)) {
+        if (d->ctx) { d->ctx->lpVtbl->Release(d->ctx); d->ctx = NULL; }
+        if (d->device) { d->device->lpVtbl->Release(d->device); d->device = NULL; }
+    }
+    return hr;
+}
+
 static BOOL d3d_init(VmDisplayIdd *d)
 {
     DXGI_SWAP_CHAIN_DESC scd;
@@ -2608,10 +2703,8 @@ static BOOL d3d_init(VmDisplayIdd *d)
                     scd.BufferDesc.Format = info.Format;
                 }
             } else {
-                hr = D3D11CreateDeviceAndSwapChain(
-                    adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
-                    NULL, 0, D3D11_SDK_VERSION,
-                    &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+                hr = d3d_create_hwnd_swap_chain(d, adapter, D3D_DRIVER_TYPE_UNKNOWN,
+                                                scd.BufferDesc.Format, scd.Flags);
             }
             adapter->lpVtbl->Release(adapter);
             if (FAILED(hr)) {
@@ -2623,10 +2716,9 @@ static BOOL d3d_init(VmDisplayIdd *d)
         }
         if (FAILED(hr)) {
             if (d->gpu_id[0]) d->shared_disabled = TRUE;
-            hr = D3D11CreateDeviceAndSwapChain(
-                NULL, d->software_renderer ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
-                NULL, 0, D3D11_SDK_VERSION,
-                &scd, &d->swap_chain, &d->device, &feature_level, &d->ctx);
+            hr = d3d_create_hwnd_swap_chain(d, NULL,
+                                            d->software_renderer ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
+                                            scd.BufferDesc.Format, scd.Flags);
         }
         if (FAILED(hr) && !d->software_renderer) {
             if (d->swap_chain) { d->swap_chain->lpVtbl->Release(d->swap_chain); d->swap_chain = NULL; }
@@ -2635,9 +2727,8 @@ static BOOL d3d_init(VmDisplayIdd *d)
             d->software_renderer = TRUE;
             d->shared_disabled = TRUE;
             scd.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-            hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0,
-                NULL, 0, D3D11_SDK_VERSION, &scd, &d->swap_chain,
-                &d->device, &feature_level, &d->ctx);
+            hr = d3d_create_hwnd_swap_chain(d, NULL, D3D_DRIVER_TYPE_WARP,
+                                            scd.BufferDesc.Format, scd.Flags);
         }
     }
 
@@ -2665,12 +2756,16 @@ static BOOL d3d_init(VmDisplayIdd *d)
     /* Create render target view from back buffer */
     {
         ID3D11Texture2D *back_buf = NULL;
+        D3D11_TEXTURE2D_DESC bb_desc;
         hr = d->swap_chain->lpVtbl->GetBuffer(d->swap_chain, 0,
                                        &IID_ID3D11Texture2D, (void **)&back_buf);
         if (FAILED(hr)) {
             ui_log(L"IDD: GetBuffer failed (0x%08X)", hr);
             return FALSE;
         }
+        back_buf->lpVtbl->GetDesc(back_buf, &bb_desc);
+        d->swap_width = bb_desc.Width;
+        d->swap_height = bb_desc.Height;
         hr = d->device->lpVtbl->CreateRenderTargetView(d->device,
                 (ID3D11Resource *)back_buf, NULL, &d->rtv);
         back_buf->lpVtbl->Release(back_buf);
@@ -2757,6 +2852,8 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
     PostMessageW(d->hwnd, WM_IDD_RESIZE_LOG, MAKEWPARAM(rc.right, rc.bottom),
                  MAKELPARAM(d->frame_width, d->frame_height));
     if (rc.right == 0 || rc.bottom == 0) {
+        d->swap_width = 0;
+        d->swap_height = 0;
         d->render_pending = FALSE;
         if (d->shared_front >= 0) {
             IddSharedSlot *front = &d->shared_slots[d->shared_front];
@@ -2778,6 +2875,10 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
     if (SUCCEEDED(hr))
         hr = d->swap_chain->lpVtbl->GetBuffer(d->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&back_buf);
     if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC bb_desc;
+        back_buf->lpVtbl->GetDesc(back_buf, &bb_desc);
+        d->swap_width = bb_desc.Width;
+        d->swap_height = bb_desc.Height;
         hr = d->device->lpVtbl->CreateRenderTargetView(d->device,
                 (ID3D11Resource *)back_buf, NULL, &d->rtv);
         back_buf->lpVtbl->Release(back_buf);
@@ -2790,7 +2891,7 @@ static BOOL d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format)
     return TRUE;
 }
 
-static void d3d_render_frame(VmDisplayIdd *d)
+static void d3d_render_frame(VmDisplayIdd *d, BOOL wait_for_present)
 {
     D3D11_MAPPED_SUBRESOURCE mapped = {0};
     D3D11_VIEWPORT vp;
@@ -2815,7 +2916,7 @@ static void d3d_render_frame(VmDisplayIdd *d)
     if (!d->rtv) return;
 
     if (d->present_event && !d->present_ready) {
-        DWORD wait = WaitForSingleObject(d->present_event, 0);
+        DWORD wait = WaitForSingleObject(d->present_event, wait_for_present ? 16 : 0);
         if (wait == WAIT_TIMEOUT) {
             d->render_pending = TRUE;
             return;
@@ -2919,11 +3020,26 @@ static void d3d_render_frame(VmDisplayIdd *d)
         d->swap_pq = pq;
     }
 
-    /* Compute letterboxed viewport within client area */
-    GetClientRect(d->render_hwnd, &rc);
+    /* Compute letterboxed viewport using exact backbuffer size to prevent TOCTOU mismatch */
     {
+        UINT target_w = d->swap_width;
+        UINT target_h = d->swap_height;
+        if (!d->composition && GetClientRect(d->render_hwnd, &rc) &&
+            rc.right > 0 && rc.bottom > 0 &&
+            ((UINT)rc.right != d->swap_width || (UINT)rc.bottom != d->swap_height)) {
+            if (!d3d_resize_swap_chain(d, DXGI_FORMAT_UNKNOWN)) {
+                LeaveCriticalSection(&d->frame_cs);
+                return;
+            }
+            target_w = d->swap_width;
+            target_h = d->swap_height;
+        } else if (d->composition && GetClientRect(d->render_hwnd, &rc) &&
+                   rc.right > 0 && rc.bottom > 0) {
+            target_w = (UINT)rc.right;
+            target_h = (UINT)rc.bottom;
+        }
         float vp_x, vp_y, vp_w, vp_h;
-        compute_letterbox((UINT)rc.right, (UINT)rc.bottom,
+        compute_letterbox(target_w, target_h,
                           d->frame_width, d->frame_height,
                           &vp_x, &vp_y, &vp_w, &vp_h);
         ZeroMemory(&vp, sizeof(vp));
@@ -2983,6 +3099,8 @@ static void d3d_cleanup(VmDisplayIdd *d)
     if (d->present_event) CloseHandle(d->present_event);
     d->present_event = NULL;
     d->swap_flags = 0;
+    d->swap_width = 0;
+    d->swap_height = 0;
     d->present_ready = FALSE;
     d->render_pending = FALSE;
     idd_shared_release(d);
@@ -4432,7 +4550,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RECT rc;
             GetClientRect(hwnd, &rc);
             if (d->render_hwnd)
-                MoveWindow(d->render_hwnd, 0, 0, rc.right, rc.bottom, TRUE);
+                SetWindowPos(d->render_hwnd, NULL, 0, 0, rc.right, rc.bottom,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             agent_overlay_resize(d->agent_overlay);
             idd_request_render(d, TRUE);
             if (d->size_mode == DISPLAY_SIZE_WINDOW) idd_update_display_size(d, FALSE);
@@ -4625,7 +4744,12 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_ERASEBKGND:
-        return 1;  /* We handle all painting via D3D11 */
+        if (wp) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        }
+        return 1;  /* Paint exposed parent strips black; render child is clipped out via WS_CLIPCHILDREN */
 
     /* ---- Mouse tracking (events forwarded from render child) ---- */
     case WM_INPUT:
@@ -4874,6 +4998,7 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     }
 
     InitializeCriticalSection(&d->frame_cs);
+    InitializeConditionVariable(&d->resize_done);
     InitializeConditionVariable(&d->gpu_refresh_done);
 
     /* Start the window thread (which will then start the recv thread) */
