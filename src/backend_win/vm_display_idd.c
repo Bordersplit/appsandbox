@@ -230,7 +230,16 @@ struct VmDisplayIdd {
     volatile BOOL stop;
     volatile LONG fullscreen;
     WINDOWPLACEMENT windowed_placement;
+    RECT windowed_rect;
+    BOOL has_windowed_rect;
     LONG_PTR windowed_style;
+    BOOL saved_fullscreen;
+    BOOL saved_maximized;
+    BOOL has_saved_window_rect;
+    int saved_window_x;
+    int saved_window_y;
+    int saved_window_w;
+    int saved_window_h;
 
     /* D3D11 */
     ID3D11Device            *device;
@@ -375,6 +384,7 @@ static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
 static void idd_poll_mouse_position(VmDisplayIdd *d);
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s);
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow);
+static BOOL idd_set_fullscreen_ex(VmDisplayIdd *d, BOOL enabled, BOOL require_overlay);
 
 /* ---- Window class ---- */
 
@@ -725,6 +735,46 @@ static void idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, si
     swprintf_s(out, out_chars, L"%s\\display_settings.json", dir);
 }
 
+static void idd_capture_window_geometry(VmDisplayIdd *d)
+{
+    RECT rc;
+    WINDOWPLACEMENT wp;
+    if (!d || !d->hwnd || !IsWindow(d->hwnd)) return;
+    d->saved_fullscreen = d->fullscreen != 0;
+    if (d->fullscreen) {
+        d->saved_maximized = (d->windowed_placement.showCmd == SW_SHOWMAXIMIZED);
+        if (!d->saved_maximized && d->has_windowed_rect &&
+            d->windowed_rect.right > d->windowed_rect.left &&
+            d->windowed_rect.bottom > d->windowed_rect.top) {
+            rc = d->windowed_rect;
+        } else {
+            rc = d->windowed_placement.rcNormalPosition;
+        }
+    } else {
+        ZeroMemory(&wp, sizeof(wp));
+        wp.length = sizeof(wp);
+        if (!GetWindowPlacement(d->hwnd, &wp)) return;
+        {
+            BOOL minimized = (wp.showCmd == SW_SHOWMINIMIZED);
+            BOOL maximized = (wp.showCmd == SW_SHOWMAXIMIZED) ||
+                             (minimized && (wp.flags & WPF_RESTORETOMAXIMIZED));
+            d->saved_maximized = maximized;
+            if (!minimized && !maximized && GetWindowRect(d->hwnd, &rc)) {
+                /* Use actual GetWindowRect so Aero-Snapped halves/quarters are preserved. */
+            } else {
+                rc = wp.rcNormalPosition;
+            }
+        }
+    }
+    if (rc.right - rc.left > 100 && rc.bottom - rc.top > 100) {
+        d->saved_window_x = (int)rc.left;
+        d->saved_window_y = (int)rc.top;
+        d->saved_window_w = (int)(rc.right - rc.left);
+        d->saved_window_h = (int)(rc.bottom - rc.top);
+        d->has_saved_window_rect = TRUE;
+    }
+}
+
 static BOOL idd_display_settings_save(VmDisplayIdd *d)
 {
     wchar_t path[MAX_PATH];
@@ -732,12 +782,26 @@ static BOOL idd_display_settings_save(VmDisplayIdd *d)
     FILE *f;
     BOOL ok;
     if (!d->vhdx_path[0]) return FALSE;
+    idd_capture_window_geometry(d);
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
     if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
     if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d}\n",
-                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
-                 d->match_window_preferred ? 1 : 0) > 0;
+    if (d->has_saved_window_rect) {
+        ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,"
+                        "\"fullscreen\":%d,\"maximized\":%d,"
+                        "\"windowX\":%d,\"windowY\":%d,\"windowWidth\":%d,\"windowHeight\":%d}\n",
+                     d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
+                     d->match_window_preferred ? 1 : 0,
+                     d->saved_fullscreen ? 1 : 0, d->saved_maximized ? 1 : 0,
+                     d->saved_window_x, d->saved_window_y,
+                     d->saved_window_w, d->saved_window_h) > 0;
+    } else {
+        ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"matchWindowSize\":%d,"
+                        "\"fullscreen\":%d,\"maximized\":%d}\n",
+                     d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
+                     d->match_window_preferred ? 1 : 0,
+                     d->saved_fullscreen ? 1 : 0, d->saved_maximized ? 1 : 0) > 0;
+    }
     if (fclose(f) != 0) ok = FALSE;
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
@@ -749,7 +813,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
 {
     wchar_t path[MAX_PATH];
     FILE *f;
-    wchar_t buf[512];
+    wchar_t buf[1024];
     size_t length;
     int value;
 
@@ -758,6 +822,9 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
     d->match_window_preferred = TRUE;
+    d->saved_fullscreen = FALSE;
+    d->saved_maximized = FALSE;
+    d->has_saved_window_rect = FALSE;
     if (!d->vhdx_path[0]) return;
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
@@ -779,6 +846,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     length = fread(buf, sizeof(wchar_t), ARRAYSIZE(buf) - 1, f);
     buf[length] = L'\0';
     if (!ferror(f) && feof(f)) {
+        int wx = 0, wy = 0, ww = 0, wh = 0;
         if (api_json_get_bool(buf, L"transmitKeyboardHotkeys", &value) ||
             api_json_get_int(buf, L"transmitKeyboardHotkeys", &value))
             d->transmit_hotkeys = value != 0;
@@ -788,6 +856,23 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
         if (api_json_get_bool(buf, L"matchWindowSize", &value) ||
             api_json_get_int(buf, L"matchWindowSize", &value))
             d->match_window_preferred = value != 0;
+        if (api_json_get_bool(buf, L"fullscreen", &value) ||
+            api_json_get_int(buf, L"fullscreen", &value))
+            d->saved_fullscreen = value != 0;
+        if (api_json_get_bool(buf, L"maximized", &value) ||
+            api_json_get_int(buf, L"maximized", &value))
+            d->saved_maximized = value != 0;
+        if (api_json_get_int(buf, L"windowX", &wx) &&
+            api_json_get_int(buf, L"windowY", &wy) &&
+            api_json_get_int(buf, L"windowWidth", &ww) &&
+            api_json_get_int(buf, L"windowHeight", &wh) &&
+            ww > 100 && wh > 100) {
+            d->saved_window_x = wx;
+            d->saved_window_y = wy;
+            d->saved_window_w = ww;
+            d->saved_window_h = wh;
+            d->has_saved_window_rect = TRUE;
+        }
     }
     fclose(f);
     if (migrated) idd_display_settings_save(d);
@@ -1954,9 +2039,11 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
             return;
         }
         if (d->shared_refresh) refresh = idd_monitor_refresh(d->hwnd, d->max_refresh);
-    } else if (d->size_follow_pending) {
-        resize_window = TRUE;
     }
+    /* In DISPLAY_SIZE_GUEST mode keep the user's host window geometry intact
+       rather than resizing 1:1 to guest resolution (which overflows 1080p hosts
+       and overwrites saved/snapped/maximized window state). */
+    (void)follow;
     d->size_update_pending = FALSE;
     d->size_follow_pending = FALSE;
     ZeroMemory(&d->size_request, sizeof(d->size_request));
@@ -3386,6 +3473,72 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
  * Window thread — creates window, initializes D3D11, runs message pump
  * ================================================================== */
 
+static void idd_compute_default_window_rect(const VmDisplayIdd *d, DWORD style, DWORD exstyle,
+                                            UINT dpi, const MONITORINFO *mi, RECT *out_rect)
+{
+    int mon_h = mi->rcMonitor.bottom - mi->rcMonitor.top;
+    int work_w = mi->rcWork.right - mi->rcWork.left;
+    int work_h = mi->rcWork.bottom - mi->rcWork.top;
+
+    /* Measure exact non-client border/titlebar overhead at target DPI */
+    RECT nc = { 0, 0, 0, 0 };
+    AdjustWindowRectExForDpi(&nc, style, FALSE, exstyle, dpi ? dpi : 96);
+    int nc_w = nc.right - nc.left;
+    int nc_h = nc.bottom - nc.top;
+
+    /* Normal cap: stay within 85% of the monitor work area */
+    int cap_client_w = (int)(work_w * 0.85f) - nc_w;
+    int cap_client_h = (int)(work_h * 0.85f) - nc_h;
+    if (cap_client_w < 320) cap_client_w = 320;
+    if (cap_client_h < 180) cap_client_h = 180;
+
+    /* Hard cap: never exceed the monitor work area */
+    int fit_client_w = work_w - nc_w;
+    int fit_client_h = work_h - nc_h;
+    if (fit_client_w < 320) fit_client_w = 320;
+    if (fit_client_h < 180) fit_client_h = 180;
+
+    /* Target 2/3 of monitor height with strict 16:9 client aspect (unit*16 x unit*9):
+       1920x1080 -> 1280x720, 1440x900 -> 1072x603, 2560x1440 -> 1712x963, 3840x2160 -> 2560x1440 */
+    int target_h = (mon_h * 2) / 3;
+    int unit = (target_h + 4) / 9;
+
+    int cap_unit_w = cap_client_w / 16;
+    int cap_unit_h = cap_client_h / 9;
+    int cap_unit = cap_unit_w < cap_unit_h ? cap_unit_w : cap_unit_h;
+    if (cap_unit < 20) cap_unit = 20;
+    if (unit > cap_unit) unit = cap_unit;
+
+    /* When Match window size is active, honor DISPLAY_MIN_HEIGHT (768) in 16:9 (1376x774)
+       if the work area can fit it, avoiding an immediate startup clamp resize. */
+    if (d->size_mode == DISPLAY_SIZE_WINDOW) {
+        int min_w_unit = (DISPLAY_MIN_WIDTH + 15) / 16;
+        int min_h_unit = (DISPLAY_MIN_HEIGHT + 8) / 9;
+        int min_unit = min_w_unit > min_h_unit ? min_w_unit : min_h_unit;
+        int fit_unit_w = fit_client_w / 16;
+        int fit_unit_h = fit_client_h / 9;
+        int fit_unit = fit_unit_w < fit_unit_h ? fit_unit_w : fit_unit_h;
+        if (unit < min_unit)
+            unit = min_unit <= fit_unit ? min_unit : fit_unit;
+    }
+
+    if (unit < 20) unit = 20;
+    int client_w = unit * 16;
+    int client_h = unit * 9;
+
+    RECT wr = { 0, 0, client_w, client_h };
+    AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, dpi ? dpi : 96);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+    int win_x = mi->rcWork.left + (work_w - win_w) / 2;
+    int win_y = mi->rcWork.top + (work_h - win_h) / 2;
+
+    out_rect->left = win_x;
+    out_rect->top = win_y;
+    out_rect->right = win_x + win_w;
+    out_rect->bottom = win_y + win_h;
+}
+
 static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)param;
@@ -3397,18 +3550,62 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 
     swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
 
-    /* Compute outer window size so the client area is exactly 1920x1080 */
+    /* Compute outer window rect: restore saved geometry or default to 2/3 monitor height (16:9 client) centered */
     {
-        DWORD style   = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
+        DWORD style   = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         DWORD exstyle = 0;
-        RECT wr = { 0, 0, 1920, 1080 };
-        AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+        int win_x = CW_USEDEFAULT, win_y = CW_USEDEFAULT;
+        int win_w = 0, win_h = 0;
+        BOOL has_saved_pos = FALSE;
+        MONITORINFO mi = { sizeof(mi) };
+        UINT init_dpi = GetDpiForSystem();
+
+        if (d->has_saved_window_rect && d->saved_window_w > 100 && d->saved_window_h > 100) {
+            RECT test_rc = { d->saved_window_x, d->saved_window_y,
+                             d->saved_window_x + d->saved_window_w,
+                             d->saved_window_y + d->saved_window_h };
+            if (MonitorFromRect(&test_rc, MONITOR_DEFAULTTONULL) != NULL) {
+                win_x = d->saved_window_x;
+                win_y = d->saved_window_y;
+                win_w = d->saved_window_w;
+                win_h = d->saved_window_h;
+                has_saved_pos = TRUE;
+            }
+        }
+
+        if (!has_saved_pos) {
+            POINT pt = { 0, 0 };
+            GetCursorPos(&pt);
+            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            if (!GetMonitorInfoW(mon, &mi)) {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+                mi.rcMonitor = mi.rcWork;
+            }
+            RECT def_rc;
+            idd_compute_default_window_rect(d, style, exstyle, init_dpi, &mi, &def_rc);
+            win_x = def_rc.left;
+            win_y = def_rc.top;
+            win_w = def_rc.right - def_rc.left;
+            win_h = def_rc.bottom - def_rc.top;
+        }
 
         d->hwnd = CreateWindowExW(
             exstyle, IDD_DISPLAY_CLASS, title, style,
-            CW_USEDEFAULT, CW_USEDEFAULT,
-            wr.right - wr.left, wr.bottom - wr.top,
+            win_x, win_y, win_w, win_h,
             NULL, NULL, d->hInstance, d);
+
+        /* Re-apply exact per-monitor DPI frame adjustment while still hidden
+           so the 16:9 client area is pixel-accurate across mixed-DPI monitors. */
+        if (d->hwnd && !has_saved_pos) {
+            UINT win_dpi = GetDpiForWindow(d->hwnd);
+            if (win_dpi && win_dpi != init_dpi) {
+                RECT exact_rc;
+                idd_compute_default_window_rect(d, style, exstyle, win_dpi, &mi, &exact_rc);
+                SetWindowPos(d->hwnd, NULL, exact_rc.left, exact_rc.top,
+                             exact_rc.right - exact_rc.left, exact_rc.bottom - exact_rc.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
     }
 
     if (!d->hwnd) {
@@ -3449,11 +3646,6 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         }
     }
 
-    /* Bring the display window to the foreground on open */
-    ShowWindow(d->hwnd, SW_SHOW);
-    BringWindowToTop(d->hwnd);
-    SetForegroundWindow(d->hwnd);
-
     /* Render child fills entire client area */
     {
         RECT rc;
@@ -3465,6 +3657,19 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
             0, 0, rc.right, rc.bottom,
             d->hwnd, NULL, d->hInstance, NULL);
     }
+
+    /* Show window in restored state (fullscreen, maximized, or windowed) */
+    if (d->saved_fullscreen) {
+        ShowWindow(d->hwnd, SW_SHOW);
+        if (idd_set_fullscreen_ex(d, TRUE, FALSE) && d->saved_maximized)
+            d->windowed_placement.showCmd = SW_SHOWMAXIMIZED;
+    } else if (d->saved_maximized) {
+        ShowWindow(d->hwnd, SW_SHOWMAXIMIZED);
+    } else {
+        ShowWindow(d->hwnd, SW_SHOW);
+    }
+    BringWindowToTop(d->hwnd);
+    SetForegroundWindow(d->hwnd);
 
     /* Separate top-level log window */
     {
@@ -3518,6 +3723,8 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     }
     if (SUCCEEDED(apartment))
         d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
+    if (d->fullscreen)
+        agent_overlay_set_fullscreen(d->agent_overlay, TRUE);
 
     /* Start the recv thread now that the window and D3D11 are ready */
     d->shared_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -3586,13 +3793,14 @@ static BOOL idd_fit_fullscreen(VmDisplayIdd *d,HMONITOR target)
         SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
 }
 
-static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
+static BOOL idd_set_fullscreen_ex(VmDisplayIdd *d,BOOL enabled,BOOL require_overlay)
 {
     if (d->fullscreen==enabled) return TRUE;
-    if (enabled && !agent_overlay_is_ready(d->agent_overlay)) return FALSE;
+    if (enabled && require_overlay && !agent_overlay_is_ready(d->agent_overlay)) return FALSE;
     if (enabled) {
         d->windowed_placement.length=sizeof(d->windowed_placement);
         if (!GetWindowPlacement(d->hwnd,&d->windowed_placement)) return FALSE;
+        d->has_windowed_rect=GetWindowRect(d->hwnd,&d->windowed_rect);
         d->windowed_style=GetWindowLongPtrW(d->hwnd,GWL_STYLE);
     }
     d->input_sizing=TRUE;
@@ -3609,12 +3817,22 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
     } else {
         SetWindowLongPtrW(d->hwnd,GWL_STYLE,d->windowed_style);
         SetWindowPlacement(d->hwnd,&d->windowed_placement);
-        SetWindowPos(d->hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        if (d->windowed_placement.showCmd!=SW_SHOWMAXIMIZED && d->has_windowed_rect) {
+            /* Restore actual pre-fullscreen rect so Aero-Snapped halves/quarters are preserved. */
+            SetWindowPos(d->hwnd,NULL,d->windowed_rect.left,d->windowed_rect.top,
+                d->windowed_rect.right-d->windowed_rect.left,
+                d->windowed_rect.bottom-d->windowed_rect.top,
+                SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        } else {
+            SetWindowPos(d->hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        }
     }
     d->input_sizing=FALSE;
     agent_overlay_set_fullscreen(d->agent_overlay,d->fullscreen);
     idd_update_display_size(d,FALSE);
     idd_update_relative_mouse(d);
+    if (d->fullscreen==enabled && d->recv_thread)
+        idd_display_settings_save(d);
     asb_events_changed();
     return d->fullscreen==enabled;
 }
@@ -3694,7 +3912,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_IDD_FULLSCREEN:
-        return d && idd_set_fullscreen(d,!!wp);
+        return d && idd_set_fullscreen_ex(d,!!wp,TRUE);
     case WM_IDD_TAKE_CONTROL:
         if (d) {
             if (wp == ASB_INPUT_USER_GRANT || wp == ASB_INPUT_USER_REVOKE || wp == ASB_INPUT_USER_CANCEL) {
@@ -3826,6 +4044,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         if (d) {
             BOOL user_initiated = d->open;
+            idd_display_settings_save(d);
 
             RemoveClipboardFormatListener(hwnd);
 
@@ -3989,6 +4208,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 (d->size_mode == DISPLAY_SIZE_WINDOW || d->size_follow_pending))
                 idd_update_display_size(d, FALSE);
             idd_update_relative_mouse(d);
+            if (msg == WM_EXITSIZEMOVE && !d->fullscreen)
+                idd_display_settings_save(d);
         }
         break;
 
