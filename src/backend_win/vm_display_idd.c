@@ -507,6 +507,7 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_LBUTTONDOWN: case WM_LBUTTONUP:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
     case WM_MOUSEWHEEL:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
@@ -4240,6 +4241,16 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             d->mouse_buttons &= ~(1u << INPUT_BTN_MIDDLE);
         }
         return 0;
+
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP: {
+        WORD xb = GET_XBUTTON_WPARAM(wp);
+        DWORD vk = (xb == XBUTTON1) ? VK_BROWSER_BACK
+                 : (xb == XBUTTON2) ? VK_BROWSER_FORWARD : 0;
+        if (d && vk && (d->mouse_in || (msg == WM_XBUTTONUP && d->input_focused)))
+            idd_forward_key(d, vk, 0, FALSE, msg == WM_XBUTTONUP);
+        return TRUE;
+    }
 
     case WM_MOUSEWHEEL:
         if (d && d->mouse_in) send_input(d, INPUT_MOUSE_WHEEL, (UINT32)(INT32)GET_WHEEL_DELTA_WPARAM(wp), 0, 0);
