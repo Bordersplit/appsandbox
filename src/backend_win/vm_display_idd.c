@@ -716,10 +716,15 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
 static void idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
 {
     wchar_t dir[MAX_PATH];
-    const wchar_t *last_slash;
+    wchar_t *last_slash;
     wcscpy_s(dir, MAX_PATH, vhdx_path);
     last_slash = wcsrchr(dir, L'\\');
-    if (last_slash) dir[last_slash - dir] = L'\0';
+    if (last_slash) {
+        *last_slash = L'\0';
+        wchar_t *prev_slash = wcsrchr(dir, L'\\');
+        if (prev_slash && _wcsicmp(prev_slash + 1, L"snapshots") == 0)
+            *prev_slash = L'\0';
+    }
     swprintf_s(out, out_chars, L"%s\\display_settings.json", dir);
 }
 
@@ -751,6 +756,8 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     size_t length;
     int value;
 
+    BOOL migrated = FALSE;
+
     d->transmit_hotkeys = FALSE;
     d->share_clipboard = TRUE;
     d->match_window_preferred = TRUE;
@@ -758,8 +765,19 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
     idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
 
     if (_wfopen_s(&f, path, L"rt, ccs=UTF-8") != 0 || !f) {
-        idd_display_settings_save(d);
-        return;
+        wchar_t legacy_dir[MAX_PATH];
+        wchar_t legacy_path[MAX_PATH];
+        wchar_t *slash;
+        wcscpy_s(legacy_dir, MAX_PATH, d->vhdx_path);
+        slash = wcsrchr(legacy_dir, L'\\');
+        if (slash) *slash = L'\0';
+        swprintf_s(legacy_path, MAX_PATH, L"%s\\display_settings.json", legacy_dir);
+        if (_wcsicmp(legacy_path, path) == 0 ||
+            _wfopen_s(&f, legacy_path, L"rt, ccs=UTF-8") != 0 || !f) {
+            idd_display_settings_save(d);
+            return;
+        }
+        migrated = TRUE;
     }
     length = fread(buf, sizeof(wchar_t), ARRAYSIZE(buf) - 1, f);
     buf[length] = L'\0';
@@ -775,6 +793,7 @@ static void idd_display_settings_load_or_create(VmDisplayIdd *d)
             d->match_window_preferred = value != 0;
     }
     fclose(f);
+    if (migrated) idd_display_settings_save(d);
 }
 
 /* ==================================================================
