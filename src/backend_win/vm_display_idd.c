@@ -336,6 +336,8 @@ struct VmDisplayIdd {
     InputPacket    held_keys[768];
     BYTE           hook_routes[768];
     BOOL           input_menu_active;
+    BOOL           fullscreen_hotkey_down;
+    BYTE           ll_mod_mask;       /* LL hook physical modifier bits */
 
     /* Guest cursor */
     HCURSOR        guest_cursor;    /* current cursor created from guest bitmap */
@@ -873,6 +875,45 @@ static BOOL idd_is_modifier(DWORD vk)
            (vk >= VK_LSHIFT && vk <= VK_RMENU);
 }
 
+static void idd_track_ll_modifier(VmDisplayIdd *d, DWORD vk, BOOL ext, BOOL up)
+{
+    BYTE bit = 0;
+    if (vk == VK_LCONTROL || (vk == VK_CONTROL && !ext)) bit = 0x01;
+    else if (vk == VK_RCONTROL || (vk == VK_CONTROL && ext)) bit = 0x02;
+    else if (vk == VK_LMENU || (vk == VK_MENU && !ext)) bit = 0x04;
+    else if (vk == VK_RMENU || (vk == VK_MENU && ext)) bit = 0x08;
+    else if (vk == VK_LSHIFT || (vk == VK_SHIFT && !ext)) bit = 0x10;
+    else if (vk == VK_RSHIFT || (vk == VK_SHIFT && ext)) bit = 0x20;
+    else if (vk == VK_LWIN) bit = 0x40;
+    else if (vk == VK_RWIN) bit = 0x80;
+    if (bit) {
+        if (up) d->ll_mod_mask &= (BYTE)~bit;
+        else    d->ll_mod_mask |= bit;
+    }
+}
+
+static BOOL idd_is_fullscreen_hotkey(const VmDisplayIdd *d, DWORD vk, BOOL alt_down)
+{
+    BOOL ctrl, alt, shift, win;
+    if (vk != VK_RETURN) return FALSE;
+    ctrl = (d->ll_mod_mask & 0x03) != 0 ||
+           ((GetAsyncKeyState(VK_CONTROL) |
+             GetAsyncKeyState(VK_LCONTROL) |
+             GetAsyncKeyState(VK_RCONTROL)) & 0x8000) != 0;
+    alt  = alt_down || (d->ll_mod_mask & 0x0C) != 0 ||
+           ((GetAsyncKeyState(VK_MENU) |
+             GetAsyncKeyState(VK_LMENU) |
+             GetAsyncKeyState(VK_RMENU)) & 0x8000) != 0;
+    shift = (d->ll_mod_mask & 0x30) != 0 ||
+            ((GetAsyncKeyState(VK_SHIFT) |
+              GetAsyncKeyState(VK_LSHIFT) |
+              GetAsyncKeyState(VK_RSHIFT)) & 0x8000) != 0;
+    win = (d->ll_mod_mask & 0xC0) != 0 ||
+          ((GetAsyncKeyState(VK_LWIN) |
+            GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+    return ctrl && alt && !shift && !win;
+}
+
 static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
 {
     VmDisplayIdd *d = t_hook_display;
@@ -880,7 +921,30 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         BOOL up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
         BOOL ext = (k->flags & LLKHF_EXTENDED) != 0;
-        BOOL focused = d->input_focused && GetForegroundWindow() == d->hwnd;
+        HWND fg = GetForegroundWindow();
+        BOOL focused = d->input_focused && (fg == d->hwnd || (fg && GetAncestor(fg, GA_ROOT) == d->hwnd));
+        idd_track_ll_modifier(d, k->vkCode, ext, up);
+        if (k->vkCode == VK_RETURN) {
+            UINT ret_idx = k->scanCode <= 255 ? (k->scanCode ? k->scanCode + (ext ? 256 : 0) : 512 + VK_RETURN) : 0;
+            BOOL already_routed = d->keyboard_version == INPUT_KEYBOARD_VERSION &&
+                                  k->scanCode <= 255 && d->hook_routes[ret_idx] != 0;
+            if (up) {
+                if (d->fullscreen_hotkey_down) {
+                    d->fullscreen_hotkey_down = FALSE;
+                    if (focused) return 1;
+                }
+            } else if (focused && !d->input_menu_active && !already_routed &&
+                       (d->fullscreen_hotkey_down ||
+                        idd_is_fullscreen_hotkey(d, k->vkCode, (k->flags & LLKHF_ALTDOWN) != 0))) {
+                if (!d->fullscreen_hotkey_down) {
+                    d->fullscreen_hotkey_down = TRUE;
+                    idd_flush_held_keys(d);
+                    PostMessageW(d->hwnd, WM_IDD_FULLSCREEN,
+                                 !InterlockedCompareExchange(&d->fullscreen, 0, 0), 1);
+                }
+                return 1;
+            }
+        }
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
             if (focused && d->transmit_hotkeys) {
                 idd_forward_key(d, k->vkCode, k->scanCode, ext, up);
@@ -925,6 +989,8 @@ static void idd_install_kbd_hook(VmDisplayIdd *d)
 {
     if (d->kbd_hook) return;
     ZeroMemory(d->hook_routes, sizeof(d->hook_routes));
+    d->ll_mod_mask = 0;
+    d->fullscreen_hotkey_down = FALSE;
     AcquireSRWLockShared(&d->input_lock);
     if (d->keyboard_version == INPUT_KEYBOARD_VERSION) {
         for (UINT i = 0; i < ARRAYSIZE(d->held_down); i++)
@@ -3414,7 +3480,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
             AppendMenuW(sysmenu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
             AppendMenuW(sysmenu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
             AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_FILE_TRANSFER, L"File transfer");
-            AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
+            AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen\tCtrl+Alt+Enter");
             if (!_wcsicmp(d->os_type, L"Windows"))
                 AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
                             L"Automatically disable non AppSandbox displays");
@@ -3567,10 +3633,10 @@ static BOOL idd_fit_fullscreen(VmDisplayIdd *d,HMONITOR target)
         SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
 }
 
-static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
+static BOOL idd_set_fullscreen_ex(VmDisplayIdd *d,BOOL enabled,BOOL require_overlay)
 {
     if (d->fullscreen==enabled) return TRUE;
-    if (enabled && !agent_overlay_is_ready(d->agent_overlay)) return FALSE;
+    if (enabled && require_overlay && !agent_overlay_is_ready(d->agent_overlay)) return FALSE;
     if (enabled) {
         d->windowed_placement.length=sizeof(d->windowed_placement);
         if (!GetWindowPlacement(d->hwnd,&d->windowed_placement)) return FALSE;
@@ -3675,7 +3741,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_IDD_FULLSCREEN:
-        return d && idd_set_fullscreen(d,!!wp);
+        return d && idd_set_fullscreen_ex(d,!!wp,lp==0);
     case WM_IDD_TAKE_CONTROL:
         if (d) {
             if (wp == ASB_INPUT_USER_GRANT || wp == ASB_INPUT_USER_REVOKE || wp == ASB_INPUT_USER_CANCEL) {
@@ -4103,6 +4169,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (d->clipboard)
                 vm_clipboard_set_sync_enabled(d->clipboard, d->share_clipboard && d->input_focused && !IsIconic(hwnd));
             if (!d->input_focused) {
+                d->ll_mod_mask = 0;
+                d->fullscreen_hotkey_down = FALSE;
                 agent_overlay_cancel_input(d->agent_overlay);
                 idd_flush_held_keys(d);
                 idd_flush_mouse_buttons(d);
@@ -4261,6 +4329,24 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BOOL ext = (lp & (1 << 24)) != 0;
         BOOL up  = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
         if (!d) break;
+        if (wp == VK_RETURN) {
+            if (up) {
+                if (d->fullscreen_hotkey_down) {
+                    d->fullscreen_hotkey_down = FALSE;
+                    return 0;
+                }
+            } else if (d->input_focused && !d->input_menu_active &&
+                       (d->fullscreen_hotkey_down ||
+                        (!(lp & (1 << 30)) &&
+                         idd_is_fullscreen_hotkey(d, (DWORD)wp, (GetKeyState(VK_MENU) & 0x8000) != 0)))) {
+                if (!d->fullscreen_hotkey_down) {
+                    d->fullscreen_hotkey_down = TRUE;
+                    idd_flush_held_keys(d);
+                    idd_set_fullscreen_ex(d, !d->fullscreen, FALSE);
+                }
+                return 0;
+            }
+        }
         if (!d->transmit_hotkeys &&
             idd_is_reserved_hotkey((DWORD)wp, (GetKeyState(VK_MENU) & 0x8000) != 0))
             break;  /* Default mode: let the host handle this hotkey. */
