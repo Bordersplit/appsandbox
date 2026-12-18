@@ -465,6 +465,8 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         /* Mark install complete on first agent connection */
         if (!vm->install_complete && !vm->is_template) {
             vm->install_complete = TRUE;
+            vm->image_path[0] = L'\0';
+            vm->resources_iso_path[0] = L'\0';
             state_changed = TRUE;
             ui_log(L"Install complete for \"%s\".", vm->name);
         }

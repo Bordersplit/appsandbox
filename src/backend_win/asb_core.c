@@ -1015,6 +1015,7 @@ static void load_vm_list(void)
         VM_AT(i).unique_id=asb_resource_id_load_w(record_ids[i],VM_AT(i).is_template,&identities_changed);
 
     /* Initialize snapshot lists, reset runtime state, load per-VM state */
+    BOOL iso_cleaned = FALSE;
     {
         int i;
         for (i = 0; i < g_vm_count; i++) {
@@ -1024,6 +1025,12 @@ static void load_vm_list(void)
             refresh_disk_size(VM_AT(i).vhdx_path, &VM_AT(i).hdd_gb);
             if (resolve_vm_gpu_selection(&VM_AT(i))) gpu_changed = TRUE;
             load_vm_state_json(&VM_AT(i));
+            if (VM_AT(i).install_complete && !VM_AT(i).is_template &&
+                (VM_AT(i).image_path[0] != L'\0' || VM_AT(i).resources_iso_path[0] != L'\0')) {
+                VM_AT(i).image_path[0] = L'\0';
+                VM_AT(i).resources_iso_path[0] = L'\0';
+                iso_cleaned = TRUE;
+            }
             if (get_vm_disk_root(VM_AT(i).vhdx_path, snap_dir) &&
                 wcslen(snap_dir) + 10 < MAX_PATH) {
                 wcscat_s(snap_dir, MAX_PATH, L"\\snapshots");
@@ -1046,7 +1053,7 @@ static void load_vm_list(void)
     int templates_migrated=asb_vm_ids_ensure(template_ids,(size_t)g_template_count);
     if (templates_migrated<0) { g_config_load_failed=TRUE;g_vm_count=0;return; }
     for (int i=0;i<g_template_count;++i) g_templates[i].unique_id=template_ids[i];
-    if ((gpu_changed || migrated || templates_migrated || identities_changed) && !save_vm_list()) {
+    if ((gpu_changed || iso_cleaned || migrated || templates_migrated || identities_changed) && !save_vm_list()) {
         g_config_load_failed = TRUE;
         g_vm_count = 0;
     }
@@ -3490,7 +3497,10 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->vm = inst;
         wcscpy_s(args->config.name, 256, inst->name);
         wcscpy_s(args->config.os_type, 32, inst->os_type);
-        wcscpy_s(args->config.image_path, MAX_PATH, inst->image_path);
+        if (!inst->install_complete || inst->is_template) {
+            wcscpy_s(args->config.image_path, MAX_PATH, inst->image_path);
+            wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
+        }
         wcscpy_s(args->config.vhdx_path, MAX_PATH, inst->vhdx_path);
         args->config.ram_mb = inst->ram_mb;
         args->config.hdd_gb = inst->hdd_gb;
@@ -3502,7 +3512,6 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
-        wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
         inst->network_cleaned = FALSE;
         asb_log(L"Starting VM \"%s\" (background)...", inst->name);
         if (inst->start_thread) CloseHandle(inst->start_thread);
