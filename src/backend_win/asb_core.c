@@ -3482,6 +3482,27 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         }
     }
 
+    {
+        int cur_si = -1, cur_bi = -1;
+        snapshot_find_current(tree, inst->vhdx_path, &cur_si, &cur_bi);
+        if (cur_si == -2 && cur_bi >= 0 && cur_bi < tree->base_branch_count) {
+            const wchar_t *bname = tree->base_branches[cur_bi].friendly_name;
+            asb_log(L"VM \"%s\" disk: Base -> %s | VHDX: %s",
+                    inst->name, bname[0] ? bname : L"Branch", inst->vhdx_path);
+        } else if (cur_si >= 0 && cur_si < tree->count &&
+                   cur_bi >= 0 && cur_bi < tree->nodes[cur_si].branch_count) {
+            const wchar_t *sname = tree->nodes[cur_si].name;
+            const wchar_t *bname = tree->nodes[cur_si].branches[cur_bi].friendly_name;
+            asb_log(L"VM \"%s\" disk: Base -> %s -> %s | VHDX: %s",
+                    inst->name,
+                    sname[0] ? sname : L"Snapshot",
+                    bname[0] ? bname : L"Branch",
+                    inst->vhdx_path);
+        } else {
+            asb_log(L"VM \"%s\" disk: Base | VHDX: %s", inst->name, inst->vhdx_path);
+        }
+    }
+
     refresh_disk_size(inst->vhdx_path, &inst->hdd_gb);
     if (!inst->handle) {
         /* Need to re-create HCS system - do it in a background thread */
